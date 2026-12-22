@@ -8,8 +8,11 @@
 ///|/
 #include "SpiralVase.hpp"
 
-#include <utility>
+#include <algorithm>
 #include <cstddef>
+#include <iomanip>
+#include <sstream>
+#include <utility>
 
 #include "libslic3r/AABBTreeLines.hpp"
 #include "libslic3r/GCode/GCodeWriter.hpp"
@@ -83,11 +86,13 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
     const AABBTreeLines::LinesDistancer previous_layer_distancer = get_layer_distancer(m_previous_layer);
     Vec2f                               last_point               = m_previous_layer.empty() ? Vec2f::Zero() : m_previous_layer.back();
     float                               len                      = 0.f;
+    // Length of filament retracted by the wipe moves that were removed from this layer.
+    float                               skipped_retraction       = 0.f;
 
     std::string        new_gcode, transition_gcode;
     std::vector<Vec2f> current_layer;
     m_reader.parse_buffer(gcode, [z, total_layer_length, layer_height, transition_in, transition_out, smooth_spiral, max_xy_smoothing = m_max_xy_smoothing,
-                                  &len, &last_point, &new_gcode, &transition_gcode, &current_layer, &previous_layer_distancer]
+                                  relative_e = m_config.use_relative_e_distances.value, &skipped_retraction, &len, &last_point, &new_gcode, &transition_gcode, &current_layer, &previous_layer_distancer]
         (GCodeReader &reader, GCodeReader::GCodeLine line) {
         if (line.cmd_is("G1")) {
             if (line.has_z()) {
@@ -143,6 +148,10 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
 
                     if (emit_gcode_line)
                         new_gcode += line.raw() + '\n';
+                } else if (line.retracting(reader)) {
+                    // The wipe move is removed together with its retraction. Remember the length,
+                    // so that the matching unretract does not push extra filament at the seam.
+                    skipped_retraction -= line.dist_E(reader);
                 }
                 return;
                 /*  Skip travel moves: the move to first perimeter point will
@@ -152,6 +161,23 @@ std::string SpiralVase::process_layer(const std::string &gcode, bool last_layer)
                     enforce some minimum length?).
                     When smooth_spiral is enabled, we're gonna end up exactly where the next layer should
                     start anyway, so we don't need the travel move */
+            } else if (skipped_retraction > 0.f && line.extruding(reader)) {
+                // Unretract following a removed wipe: only return the filament that was really retracted.
+                const float unretract = std::max(0.f, line.dist_E(reader) - skipped_retraction);
+                skipped_retraction    = 0.f;
+                if (!relative_e) {
+                    // Synchronize the absolute extruder position, as the retraction was not executed.
+                    std::ostringstream ss;
+                    ss << "G92 " << reader.extrusion_axis() << std::fixed << std::setprecision(5) << line.new_E(reader) - unretract << '\n';
+                    new_gcode += ss.str();
+                }
+                if (unretract < EPSILON)
+                    return;
+                if (relative_e)
+                    line.set(reader, E, unretract, 5);
+            } else if (!relative_e && line.retracting(reader)) {
+                // With absolute extruder distances, this move also performs the retraction of the removed wipe.
+                skipped_retraction = 0.f;
             }
         }
 
